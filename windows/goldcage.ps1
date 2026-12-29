@@ -1231,6 +1231,19 @@ function Test-SingBoxJsonSyntax([string]$SbPath) {
     return ($LASTEXITCODE -eq 0)
 }
 
+# proxy/resolv.conf 直接挂进容器：带 CRLF 或 BOM 时 Linux 认不出 nameserver，容器里所有域名都解析失败
+# （问题与修法来自 yuzhang-ai 的 PR 8）
+function Repair-ResolvConf {
+    $f = Join-Path $Root 'proxy\resolv.conf'
+    if (-not (Test-Path -LiteralPath $f)) { return }
+    $bytes = [IO.File]::ReadAllBytes($f)
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    if (-not $hasBom -and -not ($bytes -contains 13)) { return }
+    $txt = [IO.File]::ReadAllText($f, [Text.Encoding]::UTF8) -replace "`r`n?", "`n"
+    [IO.File]::WriteAllText($f, $txt, (New-Object Text.UTF8Encoding($false)))
+    Write-Host "已修复 proxy\resolv.conf 的换行格式" -ForegroundColor DarkGray
+}
+
 function Test-NetKillSwitch {
     for ($i = 0; $i -lt 5; $i++) {
         Invoke-Compose exec -T net nft list table inet goldcage_killswitch *> $null
@@ -1733,6 +1746,7 @@ if (-not (Test-Path -LiteralPath $DefaultEnv) -and (Test-Path -LiteralPath $Exam
     Use-Instance 'default'
     Set-EnvValue 'BOX_SCALE' (Get-RecommendedBoxScale)
 }
+Repair-ResolvConf
 $SingBox = Join-Path $Root 'proxy\sing-box.json'
 $SingBoxExample = Join-Path $Root 'proxy\sing-box.json.example'
 # 新建或指定另一套环境（启动器就是这样调用的），或本机只有其他环境时，不要去配置用不到的默认环境：

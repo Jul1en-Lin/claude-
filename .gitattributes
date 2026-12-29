@@ -1,0 +1,3 @@
+# 挂进 Linux 容器的文件，在 Windows 上克隆也必须保持 LF
+proxy/resolv.conf text eol=lf
+proxy/*.sh text eol=lf

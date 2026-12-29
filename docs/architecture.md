@@ -45,6 +45,7 @@
 - **DNS**：`/etc/resolv.conf` 以只读方式挂载为 `1.1.1.1 / 8.8.8.8`。sing-box 劫持所有 DNS 查询，改用 1.1.1.1 的 DoH，并经代理发出；只查 IPv4。只有 `host.docker.internal` 用本地解析。
 - **DNS 乐观缓存**（`dns.optimistic`，需要 sing-box 1.14 及以上）：缓存过期的记录先照常返回，同时在后台刷新，最多沿用 1 小时。宿主机代理短暂不可用时，常用域名照样能解析；代理一恢复，连接就能立刻建立，程序不会因为 DNS 失败（`EAI_AGAIN`）而放弃。
 - **改了 `proxy/sing-box.json` 后**：执行 `docker kill -s HUP goldcage-net-1` 就能热加载。不要重启 `net` 容器，桌面容器共用它的网络，重启会把桌面一起断网。
+- **网段避让**：Docker 分配的网段和 `tun0` 地址重叠时，`net` 启动时会自动换一个空闲网段，只改容器内的副本，不动 `sing-box.json`。用 `docker logs goldcage-net-1` 可以看到换成了哪一段。
 - **断流保护**：出口只有 `upstream-proxy` 一个，没有 `direct`。宿主机代理一断，容器就断网，不会退回直连暴露真实 IP。
 - **改不了路由**：desktop 容器没有 `NET_ADMIN`，用 sudo 也改不了路由、关不掉 TUN。程序里也没有 `HTTP_PROXY` 之类的明文代理变量。
 - **WebRTC**：Chrome 和 Claude 桌面版的启动参数里带 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`。
