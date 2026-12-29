@@ -12,8 +12,11 @@ get_env() { grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -n1 | cut -d= -f2-; }
 
 set_env() {
   local tmp; tmp="$(mktemp)"
-  awk -v k="$1" -v v="$2" '
+  # 路径按原样传递。注释示例后面可能还有生效行，不能让旧值覆盖新值。
+  GC_ENV_VALUE="$2" awk -v k="$1" '
+    BEGIN { v = ENVIRON["GC_ENV_VALUE"] }
     !done && $0 ~ "^#?" k "=" { print k "=" v; done = 1; next }
+    done && $0 ~ "^" k "=" { next }
     { print }
     END { if (!done) print k "=" v }' "$ENV_FILE" > "$tmp" && mv "$tmp" "$ENV_FILE"
 }
@@ -81,6 +84,7 @@ setup_hostrun_dirs() {
   cur_skills="$(get_env SKILLS_DIR)"
 
   if [ "$force" != "--force" ]; then
+    [ "$(get_env BOX_DIRS_SET)" = 1 ] && return 0
     # 明确关闭了互通：保持纯隔离
     if [ "$hr" = "0" ]; then return 0; fi
     # 已经配置过共享目录且目录存在：确保 HOSTRUN_ENABLED=1，不再重复打扰
@@ -88,6 +92,8 @@ setup_hostrun_dirs() {
       [ -n "$hr" ] || set_env HOSTRUN_ENABLED 1
       return 0
     fi
+  elif [ "$(get_env BOX_DIRS_SET)" = 1 ]; then
+    set_env BOX_DIRS_SET ""
   fi
 
   echo
@@ -149,6 +155,8 @@ setup_dirs() {
       echo "  ✓ 自动配置：纯隔离模式（HOSTRUN_ENABLED=0）"
     else
       set_env HOSTRUN_ENABLED 1
+      # 启动器里留空的目录表示不共享，不能再填回默认路径
+      [ "$(get_env BOX_DIRS_SET)" = 1 ] && return 0
       def_skills="$(get_env SKILLS_DIR)"; def_skills="${def_skills:-$HOME/.agents/skills}"
       mkdir -p "$def_skills" 2>/dev/null || true
       set_env SKILLS_DIR "$def_skills"

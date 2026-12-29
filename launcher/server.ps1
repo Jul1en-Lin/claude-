@@ -381,21 +381,33 @@ function Update-DockerPath {
     if (Test-Path -LiteralPath $bin) { $env:PATH = "$env:PATH;$bin" }
 }
 
-# Docker 启动过程中 docker info 可能一直不返回，必须限时，否则界面会卡死。
-# 返回「核数|内存字节」；没启动返回空串；超时返回 starting
-function Get-DockerInfo([int]$TimeoutMs = 5000) {
-    $cmd = Get-Command docker.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $cmd) { return '' }
-    $psi = New-Object Diagnostics.ProcessStartInfo $cmd.Source, 'info --format "{{.NCPU}}|{{.MemTotal}}"'
+# 单线程服务访问 Docker 要限时。边读边等待，批量 inspect 时不能让输出管道写满。
+function Invoke-DockerRead([string]$Arguments, [int]$TimeoutMs) {
+    if ($TimeoutMs -le 0) { throw [TimeoutException]::new() }
+    $cmd = Get-Command docker.exe -ErrorAction Stop | Select-Object -First 1
+    $psi = New-Object Diagnostics.ProcessStartInfo $cmd.Source, $Arguments
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $p = [Diagnostics.Process]::Start($psi)
     try {
-        $p = [Diagnostics.Process]::Start($psi)
-        if (-not $p.WaitForExit($TimeoutMs)) { try { $p.Kill() } catch { }; return 'starting' }
-        $out = $p.StandardOutput.ReadToEnd().Trim()
+        $output = $p.StandardOutput.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutMs)) {
+            try { $p.Kill() } catch { }
+            throw [TimeoutException]::new()
+        }
+        if ($p.ExitCode -ne 0) { throw 'Docker 查询失败' }
+        return $output.Result.Trim()
+    } finally { $p.Dispose() }
+}
+
+# 返回「核数|内存字节」；没启动返回空串；超时返回 starting
+function Get-DockerInfo([int]$TimeoutMs = 5000) {
+    try {
+        $out = Invoke-DockerRead 'info --format "{{.NCPU}}|{{.MemTotal}}"' $TimeoutMs
         # Docker 没启动时也可能正常返回，内容是 0|0
-        if ($p.ExitCode -eq 0 -and $out -match '^[1-9]\d*\|\d+$') { return $out }
-    } catch { }
+        if ($out -match '^[1-9]\d*\|\d+$') { return $out }
+    } catch [TimeoutException] { return 'starting' } catch { }
     return ''
 }
 
@@ -428,23 +440,71 @@ function Get-LocalEnvFiles {
     return @($files | Where-Object { Test-Path -LiteralPath $_ })
 }
 
-# 避开本目录配置、所有容器（含已停止的）登记的端口和正在监听的端口
+# 当前环境已经持有的端口可以继续用，但别的环境即使停着也优先保留。
+function Get-PortUsage([string]$OwnFile = '', [string[]]$Projects = @(), [string]$Volume = '') {
+    $used = @{}; $own = @{}; $found = $false; $others = $false
+    $defaultPort = if ((Get-ProjectPrefix) -eq 'goldcage-author') { 3317 } else { 3000 }
+    foreach ($f in (Get-LocalEnvFiles)) {
+        $isOwn = $f -eq $OwnFile
+        if (-not $isOwn) { $others = $true }
+        $ports = if ($isOwn) { $own } else { $used }
+        foreach ($path in @($f, (Join-Path (Split-Path -Parent $f) '.settings-pending'))) {
+            if ($isOwn -and $path -ne $f) { continue }
+            $map = Read-EnvMap $path
+            if ($map.DESKTOP_PORT -match '^[0-9]{1,5}$') { $ports[[int]$map.DESKTOP_PORT] = $true }
+            elseif ($path -eq $f) { $ports[$defaultPort] = $true }
+            foreach ($pair in (($map.BOX_EXTRA_PORTS -replace ' *: *', ':') -split '[,， ]+')) {
+                if ($pair -match '^([0-9]{1,5})(?::[0-9]{1,5})?$') { $ports[[int]$Matches[1]] = $true }
+            }
+        }
+    }
+
+    # 批量检查容器（含已停止的）和数据卷。只拼接来自 Docker 且格式已核实的标识。
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $ids = Invoke-DockerRead 'ps -aq' 3000
+    if ($ids) {
+        if ($ids -notmatch '\A[0-9a-f]+(?:\r?\n[0-9a-f]+)*\z') { throw '容器标识无效' }
+        $fmt = '{{with .Config.Labels}}{{index . \"com.docker.compose.project\"}}|{{index . \"com.docker.compose.service\"}}|' +
+               '{{index . \"com.docker.compose.project.working_dir\"}}{{else}}||{{end}}|' +
+               '{{range .Mounts}}{{if and (eq .Destination \"/config\") (eq .Type \"volume\")}}{{.Name}}{{end}}{{end}}|' +
+               '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}} {{end}}{{end}}{{range .NetworkSettings.Ports}}{{range .}}{{.HostPort}} {{end}}{{end}}'
+        $lines = Invoke-DockerRead ('inspect -f "' + $fmt + '" ' + ($ids -replace '\r?\n', ' ')) (3000 - $timer.ElapsedMilliseconds)
+        foreach ($line in ($lines -split '\r?\n')) {
+            $pj, $service, $workDir, $data, $bindings = $line -split '\|', 5
+            $isOwn = $pj -in $Projects
+            if ($service -in @('desktop','net') -and $pj -match '^(goldcage|claudebox)(-|$)') {
+                if ($isOwn) {
+                    $found = $true
+                    if ($service -eq 'desktop' -and $data -and -not $Volume) { $Volume = $data }
+                } else { $others = $true }
+            }
+            $ports = if ($isOwn) { $own } else { $used }
+            foreach ($m in [regex]::Matches($bindings, '[0-9]+')) { $ports[[int]$m.Value] = $true }
+        }
+    }
+    if (-not $Volume -and $Projects.Count) {
+        $Volume = if ($Projects -contains 'claudebox') { 'desktop_config' } else { "desktop-$(Split-Path -Leaf (Split-Path -Parent $OwnFile))_config" }
+    }
+    $vols = Invoke-DockerRead 'volume ls -q --filter label=goldcage.port' (3000 - $timer.ElapsedMilliseconds)
+    if ($vols) {
+        if ($vols -notmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*(?:\r?\n[A-Za-z0-9][A-Za-z0-9_.-]*)*\z') { throw '数据卷名称无效' }
+        $lines = Invoke-DockerRead ('volume inspect -f "{{.Name}}|{{index .Labels \"goldcage.port\"}}" ' + ($vols -replace '\r?\n', ' ')) (3000 - $timer.ElapsedMilliseconds)
+        foreach ($line in ($lines -split '\r?\n')) {
+            if ($line -notmatch '^([^|]+)\|([0-9]{1,5})$') { continue }
+            $p = [int]$Matches[2]
+            if ($Matches[1] -ceq $Volume) { $own[$p] = $true } else { $used[$p] = $true }
+        }
+    }
+    foreach ($ep in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+        if (-not $own.ContainsKey($ep.Port)) { $used[$ep.Port] = $true }
+    }
+    return @{ used = $used; found = $found; others = $others }
+}
+
 function Get-FreeDesktopPort {
-    $used = @{}
-    foreach ($f in (Get-LocalEnvFiles)) { $v = (Read-EnvMap $f)['DESKTOP_PORT']; if ($v) { $used["$v"] = $true } }
-    $ids = @(docker ps -aq 2>$null)
-    if ($ids.Count -gt 0) {
-        $bound = (docker inspect -f '{{range .HostConfig.PortBindings}}{{range .}}{{.HostPort}} {{end}}{{end}}' $ids 2>$null) -join ' '
-        foreach ($m in [regex]::Matches($bound, '\d+')) { $used[$m.Value] = $true }
-    }
-    # 已新建但还没启动过的环境没有容器，端口记在数据卷标签上
-    $vols = @(docker volume ls -q --filter 'label=goldcage.port' 2>$null)
-    if ($vols.Count -gt 0) {
-        $bound = (docker volume inspect -f '{{range .Labels}}{{.}} {{end}}' $vols 2>$null) -join ' '
-        foreach ($m in [regex]::Matches($bound, '\d+')) { $used[$m.Value] = $true }
-    }
+    $used = (Get-PortUsage).used
     $p = 3101
-    while ($used.ContainsKey("$p") -or (Test-LocalPort $p)) { $p++ }
+    while ($used.ContainsKey($p)) { $p++ }
     return $p
 }
 
@@ -455,6 +515,143 @@ function Get-ProjectPrefix {
         if ($raw -match '(?m)^name:\s*([A-Za-z0-9_\-]+)') { return $Matches[1] }
     }
     return 'goldcage'
+}
+
+function Get-EnvSettings($Map, [int]$DefaultPort) {
+    $mem = 8   # compose.yaml 的 MEM_LIMIT 缺省值
+    if ($Map.MEM_LIMIT -match '^([0-9]+)([gm])$') {
+        $mem = [int]$Matches[1]
+        if ($Matches[2] -eq 'm') { $mem = [int]($mem / 1024) }
+    }
+    return [ordered]@{
+        mem_gb        = $mem
+        scale         = $(if ($Map.BOX_SCALE -eq '1') { '1' } else { '2' })
+        quality       = $(if ($Map.BOX_FULLCOLOR -eq 'true') { 'full' } else { 'standard' })
+        skills_dir    = [string]$Map.SKILLS_DIR
+        desktop_dir   = [string]$Map.DESKTOP_DIR
+        downloads_dir = [string]$Map.DOWNLOADS_DIR
+        code_dir      = [string]$Map.CODE_DIR
+        desktop_port  = $(if ($Map.DESKTOP_PORT) { [int]$Map.DESKTOP_PORT } else { $DefaultPort })
+        extra_ports   = [string]$Map.BOX_EXTRA_PORTS
+    }
+}
+
+function ConvertTo-SharedDir($Value) {
+    if ($Value -isnot [string] -or $Value -match '[\p{Cc}$"''#\x60]') { throw '目录不能包含特殊符号或控制字符' }
+    $dir = $Value.Trim().Replace('\', '/')
+    if (-not $dir) { return '' }
+    if ($dir -notmatch '^[A-Za-z]:/[^:]*$') { throw '请填写完整的目录路径，例如 D:/code' }
+    try { $dir = [IO.Path]::GetFullPath($dir).Replace('\', '/').TrimEnd('/') }
+    catch { throw '目录路径无效' }
+    if ($dir.Length -le 2 -or $dir -eq $env:USERPROFILE.Replace('\', '/').TrimEnd('/')) {
+        throw '不能共享整个磁盘或用户主目录'
+    }
+    if (-not [IO.Directory]::Exists($dir)) { throw '找不到这个目录，请检查路径' }
+    return $dir
+}
+
+function ConvertTo-ExtraPorts($Value, $DesktopPort, $Used) {
+    if ($Value -isnot [string]) { throw '请填写端口号，多个端口用逗号分隔' }
+    $raw = $Value.Trim(' ') -replace ' *: *', ':' -replace ' *[,，] *', ',' -replace ' +', ','
+    if (-not $raw) { return '' }
+    $pairs = $raw -split ','
+    if ($pairs.Count -gt 10) { throw '最多可以添加 10 个端口' }
+    $extra = @(); $seen = @{}
+    foreach ($pair in $pairs) {
+        if ($pair -notmatch '\A([0-9]{1,5})(?::([0-9]{1,5}))?\z') { throw '请按 3777,8080:3000 的格式填写' }
+        $hp = [int]$Matches[1]
+        $target = $Matches[2]
+        $cp = if ($target) { [int]$target } else { $hp }
+        if ($hp -lt 1024 -or $hp -gt 65535 -or $cp -lt 1 -or $cp -gt 65535) { throw '本机端口范围为 1024 到 65535，容器端口范围为 1 到 65535' }
+        if ($hp -eq $DesktopPort -or $seen[$hp]) { throw "本机端口 $hp 与桌面端口或其他端口重复" }
+        if ($Used.ContainsKey($hp)) { throw "端口 $hp 已被占用" }
+        $seen[$hp] = $true
+        if ($target) { $extra += "${hp}:$cp" } else { $extra += "$hp" }
+    }
+    return ($extra -join ',')
+}
+
+function Save-Settings($Request) {
+    $ErrorActionPreference = 'Stop'
+    $name = $Request.instance
+    if ($name -is [string] -and ($name -like 'ext:*' -or $Request.is_external)) {
+        return @{ ok = $false; error = '请到创建这个环境的文件夹里修改设置'; errors = @{} }
+    }
+    if ($name -isnot [string] -or $name -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9_-]*\z') {
+        return @{ ok = $false; error = '找不到这个环境'; errors = @{} }
+    }
+    $dir = if ($name -eq 'default') { $Root } else { Join-Path $Root "instances\$name" }
+    $ef = Join-Path $dir '.env'
+    if (-not (Test-Path -LiteralPath $ef -PathType Leaf)) {
+        return @{ ok = $false; error = '找不到这个环境'; errors = @{} }
+    }
+    Update-DockerPath
+    if ((Get-DockerInfo 2000) -notmatch '^[0-9]+\|([0-9]+)$') {
+        return @{ ok = $false; error = '请先启动 Docker，再修改设置'; errors = @{} }
+    }
+    $maxGb = [int]([math]::Round(([double]$Matches[1]) / 1GB))
+    $em = Read-EnvMap $ef
+    $prefix = Get-ProjectPrefix
+    $projects = @("$prefix-$name")
+    if ($name -eq 'default') { $projects = @($prefix, 'claudebox') }
+    try { $usage = Get-PortUsage $ef $projects $em.DATA_VOLUME }
+    catch { return @{ ok = $false; error = '无法检查端口占用，请确认 Docker 已启动后重试'; errors = @{} } }
+    # 与 /api/state 一样，忽略启动器自动复制、从没配置过的默认模板。
+    if ($name -eq 'default' -and -not $usage.found -and -not (Test-DefaultConfigured) -and ($usage.others -or (Test-EnvUntouched))) {
+        return @{ ok = $false; error = '找不到这个环境'; errors = @{} }
+    }
+
+    $defaultPort = if ($prefix -eq 'goldcage-author') { 3317 } else { 3000 }
+    $active = Get-EnvSettings $em $defaultPort
+    $changes = [ordered]@{}; $errors = @{}
+    $mem = $Request.mem_gb
+    if (($mem -isnot [int] -and $mem -isnot [long]) -or $mem -lt 4 -or $mem -gt $maxGb) {
+        $errors.mem_gb = if ($maxGb -lt 4) { '请先给 Docker 分配至少 4 GB 内存' } else { "请填写 4 到 $maxGb 之间的整数" }
+    } elseif ($mem -ne $active.mem_gb) { $changes.MEM_LIMIT = "${mem}g" }
+    if ($Request.scale -isnot [string] -or $Request.scale -cnotmatch '\A[12]\z') { $errors.scale = '请选择 1 倍或 2 倍' }
+    elseif ($Request.scale -ne $active.scale) { $changes.BOX_SCALE = $Request.scale }
+    if ($Request.quality -isnot [string] -or $Request.quality -cnotmatch '\A(standard|full)\z') { $errors.quality = '请选择标准或全彩画质' }
+    elseif ($Request.quality -ne $active.quality) { $changes.BOX_FULLCOLOR = if ($Request.quality -eq 'full') { 'true' } else { 'false' } }
+
+    $dp = $Request.desktop_port
+    if (($dp -isnot [int] -and $dp -isnot [long]) -or $dp -lt 1024 -or $dp -gt 65535) {
+        $errors.desktop_port = '桌面端口必须是 1024 到 65535 之间的整数'
+        $dp = 0
+    } elseif ($usage.used.ContainsKey([int]$dp)) { $errors.desktop_port = "端口 $dp 已被占用" }
+    elseif ($dp -ne $active.desktop_port) { $changes.DESKTOP_PORT = "$dp" }
+
+    try {
+        $normalized = ConvertTo-ExtraPorts $Request.extra_ports $dp $usage.used
+        if ($normalized -ne $active.extra_ports) { $changes.BOX_EXTRA_PORTS = $normalized }
+    } catch { $errors.extra_ports = $_.Exception.Message }
+
+    if ($em.HOSTRUN_ENABLED -ne '0') {
+        $dirs = [ordered]@{}; $changed = $false
+        foreach ($field in @('skills_dir','desktop_dir','downloads_dir','code_dir')) {
+            try {
+                $value = ConvertTo-SharedDir $Request.$field
+                $dirs[$field.ToUpperInvariant()] = $value
+                if ($value -ne $active[$field].Replace('\', '/').TrimEnd('/')) { $changed = $true }
+            } catch { $errors[$field] = $_.Exception.Message }
+        }
+        if ($changed) {
+            foreach ($key in $dirs.Keys) { $changes[$key] = $dirs[$key] }
+            $changes.BOX_DIRS_SET = '1'
+        }
+    }
+    if ($errors.Count) { return @{ ok = $false; error = '请检查标出的设置'; errors = $errors } }
+
+    $pending = Join-Path $dir '.settings-pending'
+    if ($changes.Count) {
+        $lines = foreach ($key in $changes.Keys) { "$key=$($changes[$key])" }
+        $tmp = "$pending.$([guid]::NewGuid().ToString('N')).tmp"
+        try {
+            [IO.File]::WriteAllText($tmp, (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+            if ([IO.File]::Exists($pending)) { [IO.File]::Replace($tmp, $pending, [NullString]::Value) }
+            else { [IO.File]::Move($tmp, $pending) }
+        } finally { [IO.File]::Delete($tmp) }
+    } else { [IO.File]::Delete($pending) }
+    return @{ ok = $true }
 }
 
 function Get-LauncherState {
@@ -584,6 +781,9 @@ function Get-LauncherState {
         $volName = if ($em['DATA_VOLUME']) { $em['DATA_VOLUME'] } elseif ($dinfo -and $dinfo.data_volume) { $dinfo.data_volume } elseif ($nm -eq 'default') { 'desktop_config' } else { "desktop-${nm}_config" }
         $usedVols[$volName] = $true
 
+        $pending = Read-EnvMap (Join-Path (Split-Path -Parent $ef) '.settings-pending')
+        $settingsMap = $em.Clone()
+        foreach ($key in $pending.Keys) { $settingsMap[$key] = $pending[$key] }
         $instList.Add([ordered]@{
             id                    = $nm
             name                  = $nm
@@ -613,6 +813,8 @@ function Get-LauncherState {
             data_volume           = $volName
             hostrun_enabled       = ($em['HOSTRUN_ENABLED'] -ne '0')
             scale                 = $(if ($em['BOX_SCALE']) { $em['BOX_SCALE'] } else { '2' })
+            settings              = Get-EnvSettings $settingsMap $prt
+            settings_pending      = ($pending.Count -gt 0)
         })
     }
 
@@ -773,6 +975,13 @@ while ($true) {
         }
 
         if ($method -eq 'POST') {
+            if ($path -eq '/api/settings') {
+                try { $result = Save-Settings ($bodyText | ConvertFrom-Json -ErrorAction Stop) }
+                catch { $result = @{ ok = $false; error = '无法保存设置，请检查环境文件和目录权限'; errors = @{} } }
+                Send-JsonResponse $stream '200 OK' $result
+                $client.Close(); continue
+            }
+
             $jb = if ($bodyText) { $bodyText | ConvertFrom-Json } else { [pscustomobject]@{} }
 
             if ($path -eq '/api/parse-sub') {
@@ -867,10 +1076,15 @@ while ($true) {
                     Write-EnvKey (Join-Path $Root '.env') 'DATA_VOLUME' $vol
                     Write-EnvKey (Join-Path $Root '.env') 'BOX_NOTE' "认领自历史数据卷 $vol"
                 } else {
-                    $port = Get-FreeDesktopPort
+                    try { $port = Get-FreeDesktopPort }
+                    catch {
+                        Send-JsonResponse $stream '200 OK' @{ ok = $false; error = '无法检查端口占用，请确认 Docker 已启动后重试' }
+                        $client.Close(); continue
+                    }
                     $dir = Join-Path $Root "instances\$slug"
                     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-                    Copy-Item -LiteralPath (Join-Path $Root '.env') -Destination (Join-Path $dir '.env') -Force
+                    $base = [IO.File]::ReadAllLines((Join-Path $Root '.env')) -notmatch '^(BOX_EXTRA_PORTS|BOX_DIRS_SET)='
+                    [IO.File]::WriteAllText((Join-Path $dir '.env'), (($base -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
                     $baseSb = if (Test-Path -LiteralPath (Join-Path $Root 'proxy\sing-box.json')) { Join-Path $Root 'proxy\sing-box.json' } else { Join-Path $Root 'proxy\sing-box.json.example' }
                     Copy-Item -LiteralPath $baseSb -Destination (Join-Path $dir 'sing-box.json') -Force
                     Write-EnvKey (Join-Path $dir '.env') 'DATA_VOLUME' $vol
@@ -1059,7 +1273,7 @@ while ($true) {
                         }
                         if ($inst -eq 'default') {
                             # 默认环境的配置在项目根目录：恢复成没配置过的样子，只保留 LICENSE_KEY
-                            foreach ($f in @('.env', 'proxy\sing-box.json', 'proxy\.proxy-applied')) { Remove-Item -LiteralPath (Join-Path $Root $f) -Force -ErrorAction SilentlyContinue }
+                            foreach ($f in @('.env', '.settings-pending', '.settings-old', 'compose.ports.yaml', 'proxy\sing-box.json', 'proxy\.proxy-applied')) { Remove-Item -LiteralPath (Join-Path $Root $f) -Force -ErrorAction SilentlyContinue }
                             if ($em['LICENSE_KEY']) {
                                 Copy-Item -LiteralPath (Join-Path $Root '.env.example') -Destination $ef -Force
                                 Write-EnvKey $ef 'LICENSE_KEY' $em['LICENSE_KEY']

@@ -51,15 +51,18 @@ function Test-DefaultConfigured {
 }
 
 # 某个 compose 项目的容器 ID；默认环境连同改名前的 claudebox 项目一起查
-function Get-ProjectContainers([string]$Project, [bool]$WithLegacy, [string[]]$Filters = @()) {
+function Get-ProjectContainers([string]$Project, [bool]$WithLegacy, [string[]]$Filters = @(), [bool]$RequireStatus = $false) {
     $projects = @($Project); if ($WithLegacy) { $projects += 'claudebox' }
     $extra = @(); foreach ($f in $Filters) { $extra += @('--filter', $f) }
-    foreach ($pj in $projects) { docker ps -aq --filter "label=com.docker.compose.project=$pj" @extra 2>$null }
+    foreach ($pj in $projects) {
+        docker ps -aq --filter "label=com.docker.compose.project=$pj" @extra 2>$null
+        if ($RequireStatus -and $LASTEXITCODE -ne 0) { Fail '无法确认桌面是否已停止，请检查 Docker 后重试' }
+    }
 }
 
 # 当前环境的某个服务是否在运行。只认自己的容器：端口上有响应可能是别的程序占着
-function Test-ServiceRunning([string]$Service) {
-    return [bool](Get-ProjectContainers $script:ProjectName ($script:CurrentInstance -eq 'default') @("label=com.docker.compose.service=$Service", 'status=running'))
+function Test-ServiceRunning([string]$Service, [bool]$RequireStatus = $false) {
+    return [bool](Get-ProjectContainers $script:ProjectName ($script:CurrentInstance -eq 'default') @("label=com.docker.compose.service=$Service", 'status=running') $RequireStatus)
 }
 
 # 已有的环境。只用启动器新建过环境的人没有默认环境，这时不列 default
@@ -122,10 +125,34 @@ function ConvertTo-NativeArg([string]$s) {
     return ($s -replace '(\\*)"', '$1$1\"')
 }
 
+# .env 也可能被手工编辑。只用校验过的数字生成本机回环端口映射。
+function Update-PortsFile([string]$Path) {
+    $desktopPort = Get-EnvValue 'DESKTOP_PORT'
+    if (-not $desktopPort) { $desktopPort = '3000' }
+    $entries = @(); $seen = @{}
+    foreach ($pair in ((Get-EnvValue 'BOX_EXTRA_PORTS') -split '[,，]')) {
+        if ($pair -notmatch '\A *([0-9]{1,5})(?: *: *([0-9]{1,5}))? *\z') { continue }
+        $hp = [int]$Matches[1]
+        $cp = if ($Matches[2]) { [int]$Matches[2] } else { $hp }
+        if ($hp -lt 1024 -or $hp -gt 65535 -or $cp -lt 1 -or $cp -gt 65535) { continue }
+        if ($hp -eq $desktopPort -or $seen[$hp]) { continue }
+        $seen[$hp] = $true
+        $entries += "      - `"127.0.0.1:${hp}:$cp`""
+        if ($entries.Count -ge 10) { break }
+    }
+    if ($entries.Count) {
+        $lines = @('services:', '  net:', '    ports:') + $entries
+        Write-SettingsFile $Path $lines
+    } else { [IO.File]::Delete($Path) }
+}
+
 function Invoke-Compose {
     $files = @('-p', $script:ProjectName, '--env-file', $script:EnvFile, '-f', 'compose.yaml')
     if (Test-Path -LiteralPath (Join-Path $Root 'compose.override.yaml')) { $files += @('-f', 'compose.override.yaml') }
     if (Test-Path -LiteralPath (Join-Path $Root 'compose.custom.yaml'))   { $files += @('-f', 'compose.custom.yaml') }
+    $portsFile = Join-Path (Split-Path -Parent $script:EnvFile) 'compose.ports.yaml'
+    if ($args[0] -eq 'up') { Update-PortsFile $portsFile }
+    if (Test-Path -LiteralPath $portsFile) { $files += @('-f', $portsFile) }
     & docker compose @files @args
 }
 
@@ -148,13 +175,56 @@ function Get-EnvValue([string]$Key) {
 function Set-EnvValue([string]$Key, [string]$Value) {
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($l in Get-EnvLines) { $lines.Add($l) }
-    $done = $false
+    # 设置应用时保留了模板注释，以最后一条有效配置为准。
+    $index = -1
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if (-not $done -and $lines[$i] -match "^#?$Key=") { $lines[$i] = "$Key=$Value"; $done = $true }
+        if ($lines[$i] -match "^$Key=" -or ($index -lt 0 -and $lines[$i] -match "^#$Key=")) { $index = $i }
     }
-    if (-not $done) { $lines.Add("$Key=$Value") }
+    if ($index -lt 0) { $lines.Add("$Key=$Value") } else { $lines[$index] = "$Key=$Value" }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($EnvFile, (($lines -join "`n") + "`n"), $utf8NoBom)
+}
+
+# 先写完整文件再替换，避免启动中断时只写进一部分设置。
+function Write-SettingsFile([string]$Path, [string[]]$Lines) {
+    $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($tmp, (($Lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $Path) }
+    } finally { [IO.File]::Delete($tmp) }
+}
+
+# 应用时保留原来的有效行；回退时 !KEY 表示删掉新增的行，模板里的注释始终不动。
+function Set-SettingsFromFile([string]$Path, [string]$Backup = '') {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.AddRange([IO.File]::ReadAllLines($EnvFile))
+    $before = @()
+    if ($Backup -and [IO.File]::Exists($Backup)) { $before = @([IO.File]::ReadAllLines($Backup)) }
+    $originalCount = $before.Count
+    $isolated = $PureIsolation -or (Get-EnvValue 'HOSTRUN_ENABLED') -eq '0'
+    foreach ($entry in [IO.File]::ReadAllLines($Path)) {
+        $remove = $entry.StartsWith('!')
+        if ($remove -and -not $Backup) { $key = $entry.Substring(1) }
+        elseif ($entry -cmatch '^([A-Z_]+)=') { $key = $Matches[1] }
+        else { continue }
+        if ($key -cnotin @('MEM_LIMIT','BOX_SCALE','BOX_FULLCOLOR','DESKTOP_PORT','BOX_EXTRA_PORTS')) {
+            if ($key -cnotin @('SKILLS_DIR','DESKTOP_DIR','DOWNLOADS_DIR','CODE_DIR','BOX_DIRS_SET')) { continue }
+            if ($Backup -and $isolated) { continue }
+        }
+        $previous = "!$key"
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            if ($lines[$i] -cnotmatch "^$key=") { continue }
+            $previous = $lines[$i]
+            if ($remove) { $lines.RemoveAt($i) } else { $lines[$i] = $entry }
+            break
+        }
+        if (-not $remove -and $previous -eq "!$key") { $lines.Add($entry) }
+        # 上次可能被出口校验拦下，原值不能覆盖。之后又改了其他项时，只补上新增的键。
+        if ($Backup -and $before -cnotcontains "!$key" -and -not ($before -cmatch "^$key=")) { $before += $previous }
+    }
+    if ($before.Count -gt $originalCount) { Write-SettingsFile $Backup $before }
+    if (-not $Backup -or $before.Count) { Write-SettingsFile $EnvFile $lines.ToArray() }
 }
 
 # ---------- 目录询问 ----------
@@ -220,6 +290,10 @@ function Ask-Dir([string]$Key, [string]$Desc, [string]$Default, [bool]$AllowEmpt
 }
 
 function Setup-HostrunDirs([bool]$Force) {
+    if ((Get-EnvValue 'BOX_DIRS_SET') -eq '1') {
+        if (-not $Force) { return }
+        Set-EnvValue 'BOX_DIRS_SET' ''
+    }
     $hr = Get-EnvValue 'HOSTRUN_ENABLED'
     $curCode = Get-EnvValue 'CODE_DIR'
     $curSkills = Get-EnvValue 'SKILLS_DIR'
@@ -294,6 +368,7 @@ function Setup-Dirs([bool]$Force) {
             Write-Host "  ✓ 自动配置：纯隔离模式（HOSTRUN_ENABLED=0）" -ForegroundColor Green
         } else {
             Set-EnvValue 'HOSTRUN_ENABLED' '1'
+            if ((Get-EnvValue 'BOX_DIRS_SET') -eq '1') { return }
             $profileNorm = ($env:USERPROFILE -replace '\\', '/').TrimEnd('/')
             $curSkills = Get-EnvValue 'SKILLS_DIR'
             $defSkills = if ($curSkills) { $curSkills } else { "$profileNorm/.agents/skills" }
@@ -1543,11 +1618,23 @@ function Sync-OutletFromEnv {
 
 function Get-FreeDesktopPort {
     $used = New-Object System.Collections.Generic.List[int]
-    foreach ($nm in (Get-InstanceList)) {
-        $ef = if ($nm -eq 'default') { Join-Path $Root '.env' } else { Join-Path $InstancesDir "$nm\.env" }
-        if (Test-Path -LiteralPath $ef) {
-            $pl = Get-Content -LiteralPath $ef -Encoding UTF8 | Where-Object { $_ -match '^DESKTOP_PORT=' } | Select-Object -Last 1
-            if ($pl) { $pv = 0; if ([int]::TryParse($pl.Substring(13).Trim(), [ref]$pv)) { $used.Add($pv) } }
+    $dirs = @($Root)
+    if (Test-Path -LiteralPath $InstancesDir) {
+        $dirs += @(Get-ChildItem -LiteralPath $InstancesDir -Directory | ForEach-Object { $_.FullName })
+    }
+    foreach ($dir in $dirs) {
+        foreach ($file in @('.env', '.settings-pending')) {
+            $path = Join-Path $dir $file
+            if (-not (Test-Path -LiteralPath $path)) { continue }
+            foreach ($line in [IO.File]::ReadAllLines($path)) {
+                if ($line -match '^DESKTOP_PORT=([0-9]{1,5})$') { $used.Add([int]$Matches[1]) }
+                if ($line -match '^BOX_EXTRA_PORTS=(.*)$') {
+                    $extra = $Matches[1] -replace ' *: *', ':'
+                    foreach ($pair in ($extra -split '[,， ]+')) {
+                        if ($pair -match '^([0-9]{1,5})(?::[0-9]{1,5})?$') { $used.Add([int]$Matches[1]) }
+                    }
+                }
+            }
         }
     }
     # 所有容器登记的端口，包括其他安装目录里已停止的：它们没在监听，但一启动就会撞上
@@ -1559,7 +1646,7 @@ function Get-FreeDesktopPort {
     # 已新建但还没启动过的环境没有容器，端口记在数据卷标签上
     $vols = @(docker volume ls -q --filter 'label=goldcage.port' 2>$null)
     if ($vols.Count -gt 0) {
-        $bound = (docker volume inspect -f '{{range .Labels}}{{.}} {{end}}' $vols 2>$null) -join ' '
+        $bound = (docker volume inspect -f (ConvertTo-NativeArg '{{index .Labels "goldcage.port"}}') $vols 2>$null) -join ' '
         foreach ($m in [regex]::Matches($bound, '\d+')) { $used.Add([int]$m.Value) }
     }
     $p = 3001
@@ -1588,7 +1675,8 @@ function New-GoldCageInstance([string]$Name) {
     $baseSb  = if (Test-Path -LiteralPath (Join-Path $Root 'proxy\sing-box.json')) { Join-Path $Root 'proxy\sing-box.json' } else { Join-Path $Root 'proxy\sing-box.json.example' }
     $port = Get-FreeDesktopPort
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    Copy-Item -LiteralPath $baseEnv -Destination (Join-Path $dir '.env')
+    $baseLines = [IO.File]::ReadAllLines($baseEnv) -notmatch '^(BOX_EXTRA_PORTS|BOX_DIRS_SET)='
+    Write-SettingsFile (Join-Path $dir '.env') $baseLines
     Copy-Item -LiteralPath $baseSb  -Destination (Join-Path $dir 'sing-box.json')
 
     Use-Instance $Name
@@ -1643,16 +1731,41 @@ function Resolve-PortConflict {
     Fail "端口 $port 正被其他程序占用$by，环境没有启动。请先关闭占用它的程序；或者把 $($script:EnvFile) 里的 DESKTOP_PORT 改成别的端口，再重新启动"
 }
 
+function Wait-DesktopReady([string]$Url) {
+    Write-Host "等待桌面就绪..."
+    $t0 = Get-Date; $told = $false
+    while (((Get-Date) - $t0).TotalMinutes -lt 5) {
+        try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 $Url | Out-Null; return $true } catch { Start-Sleep -Seconds 2 }
+        if (-not $told -and ((Get-Date) - $t0).TotalSeconds -gt 30) {
+            Write-Host "（新数据卷第一次启动时，要在桌面里装好 Claude Code，网络慢时需要几分钟）" -ForegroundColor DarkGray
+            $told = $true
+        }
+    }
+    return $false
+}
+
 function Start-Box([bool]$OpenBrowser = $true) {
     Sync-OutletFromEnv
+    Ensure-Docker
+    $dir = Split-Path -Parent $EnvFile
+    $pending = Join-Path $dir '.settings-pending'
+    $old = Join-Path $dir '.settings-old'
+    $pendingTime = $null; $applying = $false; $refreshDirs = $false
+    if (([IO.File]::Exists($pending) -or [IO.File]::Exists($old)) -and -not (Test-ServiceRunning 'desktop' $true)) {
+        try {
+            $pendingTime = [IO.File]::GetLastWriteTimeUtc($pending)
+            if ([IO.File]::Exists($pending)) { Set-SettingsFromFile $pending $old }
+            $applying = [IO.File]::Exists($old)
+        } catch { Fail "无法应用环境设置：$($_.Exception.Message)" }
+    }
     Setup-Dirs $false
     $d = Get-EnvValue 'DATA_DIR'
     Write-Host ""
     Write-Host "======== 实例 $($script:CurrentInstance) ========" -ForegroundColor Cyan
     if ($d) { Write-Host "数据目录：$d" } else { Write-Host "数据目录：（Docker 内部存储）" }
 
-    Ensure-Docker
-    Resolve-PortConflict
+    # 新设置指定的端口不能自动换号，也不能在出口校验前直接退出。
+    if (-not $applying) { Resolve-PortConflict }
     Ensure-Identity
     if ((Get-EnvValue 'BOX_SCALE') -eq '1' -and (Get-RecommendedBoxScale) -eq '2') {
         Write-Host "  💡 检测到当前 Windows 屏幕开启了高分屏/分数缩放（125%+），若觉得桌面字体发糊，可将 .env 中 BOX_SCALE=1 改为 BOX_SCALE=2 后重启容器。" -ForegroundColor Cyan
@@ -1678,22 +1791,48 @@ function Start-Box([bool]$OpenBrowser = $true) {
         if ($legacy) { docker compose -p claudebox down *> $null }
     }
 
-    Invoke-Compose up -d
-    if ($LASTEXITCODE -ne 0) { Fail "启动失败，请根据上面的报错排查，或附上这段输出到项目 Issue 反馈" }
-    Test-NetKillSwitch
-
-    $port = Get-EnvValue 'DESKTOP_PORT'; if (-not $port) { $port = '3000' }
-    $url = "http://127.0.0.1:$port"
-    Write-Host "等待桌面就绪..."
-    $t0 = Get-Date; $told = $false
-    while (((Get-Date) - $t0).TotalMinutes -lt 5) {
-        try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 $url | Out-Null; break } catch { Start-Sleep -Seconds 2 }
-        if (-not $told -and ((Get-Date) - $t0).TotalSeconds -gt 30) {
-            Write-Host "（新数据卷第一次启动时，要在桌面里装好 Claude Code，网络慢时需要几分钟）" -ForegroundColor DarkGray
-            $told = $true
+    while ($true) {
+        $port = Get-EnvValue 'DESKTOP_PORT'; if (-not $port) { $port = '3000' }
+        $url = "http://127.0.0.1:$port"
+        $failure = ''
+        if ($applying -and -not (Test-ServiceRunning 'net') -and (Test-PortLocal ([int]$port))) {
+            $failure = "端口 $port 正被其他程序占用"
+        } else {
+            try {
+                Invoke-Compose up -d
+                if ($LASTEXITCODE -ne 0) { $failure = '启动失败，请根据上面的报错排查，或附上这段输出到项目 Issue 反馈' }
+            } catch { $failure = "启动失败：$($_.Exception.Message)" }
+            if (-not $failure) {
+                Test-NetKillSwitch
+                if (-not (Wait-DesktopReady $url)) {
+                    $failure = "等了 5 分钟，$url 仍打不开。请根据上面的网关日志排查，或附上这段输出到项目 Issue 反馈"
+                    if ($applying) { $failure = '应用新设置后桌面一直没有响应' } else { Invoke-Compose logs --tail 10 net }
+                }
+            }
         }
+        if ($pendingTime) {
+            try {
+                if ($failure -and $applying) { Set-SettingsFromFile $old }
+                elseif ($applying -and (Get-EnvValue 'HOSTRUN_ENABLED') -ne '0') {
+                    # SSH 已连通也要把新的共享目录同步给 hostrun。
+                    $refreshDirs = [bool]([IO.File]::ReadAllLines($old) -match '^!?BOX_DIRS_SET(=|$)')
+                }
+                # 启动期间再次保存的修改留给下次启动。
+                if ([IO.File]::GetLastWriteTimeUtc($pending) -eq $pendingTime) { [IO.File]::Delete($pending) }
+                if ($applying) { [IO.File]::Delete($old) }
+            } catch { Fail "无法恢复或清理环境设置：$($_.Exception.Message)" }
+            $pendingTime = $null
+            if ($failure -and $applying) {
+                $applying = $false
+                Write-Host 'GC_SETTINGS_REVERTED'
+                Write-Host "  $failure。已恢复原来的设置，正在重新启动桌面。" -ForegroundColor Yellow
+                continue
+            }
+        }
+        if ($failure) { Fail $failure }
+        break
     }
-    Ensure-Hostrun $false
+    Ensure-Hostrun $refreshDirs
     if ($OpenBrowser) {
         Open-Desktop $url
         Write-Host "GoldCage 已启动：$url（建议用 Chrome 或 Edge 打开，剪贴板才能双向使用）" -ForegroundColor Green
@@ -1932,9 +2071,11 @@ if ($Action -eq 'hostrun') {
             exit 0
         }
         Write-Host "正在重新挂载共享目录并启动容器..."
-        Ensure-Identity
-        Invoke-Compose up -d
-        if ($LASTEXITCODE -ne 0) { Fail "容器启动失败" }
+        if (Test-ServiceRunning 'desktop') {
+            Ensure-Identity
+            Invoke-Compose up -d
+            if ($LASTEXITCODE -ne 0) { Fail "容器启动失败" }
+        } else { Start-Box $false }
     } elseif (-not (Invoke-Compose ps -q desktop 2>$null)) {
         Start-Box $false
     }
@@ -1946,10 +2087,10 @@ if ($Action -eq 'hostrun') {
 # 容器常驻后台：已经在运行也先同步 .env 出口配置并校验出口 IP 是否变动或落入不支持地区，通过后再打开窗口
 if ($Action -eq 'start') {
     Sync-OutletFromEnv
-    $port = Get-EnvValue 'DESKTOP_PORT'; if (-not $port) { $port = '3000' }
-    $url = "http://127.0.0.1:$port"
     $up = $false
     if (Test-ServiceRunning 'desktop') {
+        $port = Get-EnvValue 'DESKTOP_PORT'; if (-not $port) { $port = '3000' }
+        $url = "http://127.0.0.1:$port"
         try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 $url | Out-Null; $up = $true } catch { }
     }
     if ($up) {

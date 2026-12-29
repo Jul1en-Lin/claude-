@@ -11,6 +11,7 @@ use JSON::PP qw(encode_json decode_json);
 use POSIX qw(:sys_wait_h strftime);
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
+use File::Temp qw(tempfile);
 
 binmode(STDOUT, ':utf8');
 binmode(STDERR, ':utf8');
@@ -314,12 +315,31 @@ sub discover_docker_projects {
     return \%projs;
 }
 
+my @SHARED_DIRS = qw(skills_dir desktop_dir downloads_dir code_dir);
+
+sub env_settings {
+    my ($env, $port) = @_;
+    my $mem = 8;  # compose.yaml 的 MEM_LIMIT 默认值
+    if (($env->{MEM_LIMIT} // '') =~ /\A([0-9]+)([gm])\z/i) {
+        $mem = lc($2) eq 'm' ? int(($1 + 512) / 1024) : int($1);
+    }
+    return {
+        mem_gb       => $mem,
+        scale        => (($env->{BOX_SCALE} // '') eq '1' ? '1' : '2'),
+        quality      => (lc($env->{BOX_FULLCOLOR} // '') eq 'true' ? 'full' : 'standard'),
+        desktop_port => int($env->{DESKTOP_PORT} || $port),
+        extra_ports  => ($env->{BOX_EXTRA_PORTS} // ''),
+        map { $_ => ($env->{uc $_} // '') } @SHARED_DIRS,
+    };
+}
+
 sub build_instance_record {
     my ($id, $nm, $proj, $wdir, $ef, $def_port_fallback, $docker_running, $dinfo, $is_ext, $disc_label) = @_;
     my $env = f_exists($ef) ? read_env_map($ef) : {};
     my $cenv = ($dinfo && $dinfo->{cenv}) ? $dinfo->{cenv} : {};
 
     my $prt = int($env->{DESKTOP_PORT} || ($dinfo && $dinfo->{host_port}) || $def_port_fallback);
+    my $pending = read_env_map(dirname($ef) . '/.settings-pending');
     # 只看自己的容器：端口有响应可能是别的程序占着
     my $running = ($docker_running && $dinfo && $dinfo->{running}) ? 1 : 0;
 
@@ -398,6 +418,8 @@ sub build_instance_record {
         status                => ($running ? 'running' : 'stopped'),
         desktop_port          => $prt,
         url                   => "http://127.0.0.1:$prt",
+        settings              => env_settings({ %$env, %$pending }, $prt),
+        settings_pending      => (keys %$pending ? JSON::PP::true : JSON::PP::false),
         proxy_mode            => $pmode,
         proxy_port            => $pport,
         proxy_node_url        => $node_url,
@@ -437,11 +459,12 @@ sub default_configured {
 }
 
 sub build_state {
+    my ($read_only) = @_;
     my $prefix = get_project_prefix();
     my ($author_rc) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && is_author");
     my $is_author = ($author_rc == 0) ? JSON::PP::true : JSON::PP::false;
 
-    if (!f_exists("$ROOT/.env") && f_exists("$ROOT/.env.example")) {
+    if (!$read_only && !f_exists("$ROOT/.env") && f_exists("$ROOT/.env.example")) {
         run_bash_capture("cd " . shell_quote($ROOT) . " && cp .env.example .env && chmod 600 .env");
     }
 
@@ -607,6 +630,134 @@ sub need_docker_msg {
     return '请先启动 Docker Desktop，再新建或认领环境（需要检查是否和已有环境冲突）';
 }
 
+sub settings_error {
+    my ($msg, $errors) = @_;
+    return { ok => JSON::PP::false, error => $msg, errors => ($errors // {}) };
+}
+
+sub settings_dir_error {
+    my ($dir) = @_;
+    return '请填写目录路径，不共享请留空' if !defined($dir) || ref($dir);
+    return '' if $dir eq '';
+    return '路径含有不支持的字符' if $dir =~ /[\$"'#\\`:\p{Cc}]/;
+    return '请填写 /Users 或 /Volumes 下的完整路径' unless $dir =~ m{\A/(?:Users|Volumes)/.};
+    return '找不到这个目录' unless d_exists($dir);
+    # 符号链接和 .. 也不能指向主目录本身或允许范围之外。
+    my $real = abs_path(fs_bytes($dir)) // '';
+    return '目录必须位于 /Users 或 /Volumes 下' unless $real =~ m{\A/(?:Users|Volumes)/.};
+    return '不能共享整个用户主目录' if $real eq (abs_path($ENV{HOME} // '') // '');
+    return '';
+}
+
+sub settings_extra_ports {
+    my ($value, $desktop, $errors) = @_;
+    unless (encode_json($value) =~ /\A"/) {
+        $errors->{extra_ports} = '请用逗号分隔端口，不需要请留空';
+        return ();
+    }
+    $value =~ tr/，/,/;
+    $value =~ s/\A +| +\z//g;
+    $value =~ s/ *([,:]) */$1/g;
+    $value =~ s/ +/,/g;
+    my @items = split /,/, $value, -1;
+    my (@ports, %seen);
+    $errors->{extra_ports} = '最多添加 10 个端口' if @items > 10;
+    for my $item (@items) {
+        last if $errors->{extra_ports};
+        unless ($item =~ /\A([0-9]{1,5})(?::([0-9]{1,5}))?\z/) {
+            $errors->{extra_ports} = '请按 3777,8080:3000 的格式填写';
+            last;
+        }
+        my ($h, $c) = (int($1), defined($2) ? int($2) : undef);
+        if ($h < 1024 || $h > 65535) { $errors->{extra_ports} = '本机端口范围是 1024–65535'; }
+        elsif (defined($c) && ($c < 1 || $c > 65535)) { $errors->{extra_ports} = '容器端口范围是 1–65535'; }
+        elsif ($h == $desktop) { $errors->{extra_ports} = '额外端口不能与桌面端口相同'; }
+        elsif ($seen{$h}++) { $errors->{extra_ports} = "本机端口 $h 重复了"; }
+        else { push @ports, defined($c) ? "$h:$c" : "$h"; }
+    }
+    return @ports;
+}
+
+sub check_settings_ports {
+    my ($target, $desktop, $extra, $errors) = @_;
+    my @hosts = ($desktop, map { (split /:/)[0] } @$extra);
+    my $cmd = ". mac/lib-instance.sh && instance_use " . shell_quote($target->{inst_arg})
+            . " && settings_busy_ports " . join(' ', map { shell_quote($_) } @hosts);
+    # 其他安装目录还可能有尚未登记到 Docker 的待生效端口。
+    for my $other (values %ENV_REGISTRY) {
+        next unless $other->{is_ext} && $other->{env_file} ne $target->{env_file};
+        $cmd .= " && configured_ports " . shell_quote($other->{env_file});
+    }
+    my ($rc, $out) = run_bash_capture($cmd);
+    return 0 if $rc;
+    my %busy = map { $_ => 1 } split /\r?\n/, $out;
+    for my $p (@hosts) {
+        next unless $busy{$p};
+        $errors->{$p == $desktop ? 'desktop_port' : 'extra_ports'} //= "端口 $p 已被占用，请换一个";
+    }
+    return 1;
+}
+
+sub stage_settings {
+    my ($dir, @lines) = @_;
+    my $path = fs_bytes("$dir/.settings-pending");
+    return !-e $path || unlink($path) unless @lines;
+    my ($fh, $tmp) = eval { tempfile('.settings-pending.XXXXXX', DIR => fs_bytes($dir)) };
+    return 0 unless $fh;
+    if (print($fh fs_bytes(join("\n", @lines) . "\n")) && close($fh) && rename($tmp, $path)) { return 1; }
+    unlink($tmp);
+    return 0;
+}
+
+sub handle_settings {
+    my ($body) = @_;
+    return settings_error('设置格式有误') unless ref($body) eq 'HASH';
+    # 重新读取环境列表，不创建默认 .env，也不为未知名称推测路径。
+    my $docker = build_state(1)->{docker};
+    return settings_error('请先启动 Docker，再修改设置') unless $docker->{running};
+    my $t = $ENV_REGISTRY{$body->{instance} // ''};
+    return settings_error('找不到这个环境', { instance => '环境不存在' }) unless $t;
+    return settings_error('不能在这里修改其他安装目录的环境', { instance => '请选择本地环境' }) if $t->{is_ext};
+    return settings_error('找不到环境配置文件') unless f_exists($t->{env_file});
+
+    my $env = read_env_map($t->{env_file});
+    my $cur = env_settings($env, $t->{desktop_port});
+    my ($mem, $scale, $quality, $port) = @$body{qw(mem_gb scale quality desktop_port)};
+    my $max = $docker->{mem_gb};
+    my %errors;
+    $errors{mem_gb} = $max < 4 ? '请先把 Docker 的内存调到至少 4 GB' : "内存请填写 4 到 $max 之间的整数（GB）"
+        unless encode_json($mem) =~ /\A[0-9]+\z/ && $mem >= 4 && $mem <= $max;
+    $errors{scale} = '请选择 1 倍或 2 倍缩放' unless encode_json($scale) =~ /\A"[12]"\z/;
+    $errors{quality} = '请选择标准或全彩画质' unless ($quality // '') =~ /\A(?:standard|full)\z/;
+    $errors{desktop_port} = '桌面端口请填写 1024–65535 之间的整数'
+        unless encode_json($port) =~ /\A[0-9]+\z/ && $port >= 1024 && $port <= 65535;
+    my @extra = settings_extra_ports($body->{extra_ports}, $errors{desktop_port} ? 0 : $port, \%errors);
+    my @dirs;
+    if (($env->{HOSTRUN_ENABLED} // '1') ne '0') {
+        for my $field (@SHARED_DIRS) {
+            my $err = settings_dir_error($body->{$field});
+            $errors{$field} = $err if $err;
+        }
+        if (!%errors && grep { $body->{$_} ne $cur->{$_} } @SHARED_DIRS) {
+            @dirs = (map { uc($_) . "=$body->{$_}" } @SHARED_DIRS);
+            push @dirs, 'BOX_DIRS_SET=1';
+        }
+    }
+    return settings_error('请检查填写的环境设置', \%errors) if %errors;
+    return settings_error('无法检查 Docker 端口，请稍后重试') unless check_settings_ports($t, $port, \@extra, \%errors);
+    return settings_error('请更换被占用的端口', \%errors) if %errors;
+
+    my @lines;
+    push @lines, "MEM_LIMIT=${mem}g" if $mem != $cur->{mem_gb};
+    push @lines, "BOX_SCALE=$scale" if $scale ne $cur->{scale};
+    push @lines, 'BOX_FULLCOLOR=' . ($quality eq 'full' ? 'true' : 'false') if $quality ne $cur->{quality};
+    push @lines, "DESKTOP_PORT=$port" if $port != $cur->{desktop_port};
+    my $extra = join(',', @extra);
+    push @lines, "BOX_EXTRA_PORTS=$extra" if $extra ne $cur->{extra_ports};
+    stage_settings(dirname($t->{env_file}), @lines, @dirs) or return settings_error('保存设置失败，请检查目录权限');
+    return { ok => JSON::PP::true };
+}
+
 sub handle_rename {
     my ($body) = @_;
     my $t    = resolve_target_env($body->{instance} // 'default');
@@ -725,10 +876,9 @@ sub handle_create {
     $note =~ s/[\r\n]+/ /g;
 
     my $prep = "set -e; cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; "
-             . "base_env='.env'; [ -f \"\$base_env\" ] || base_env='.env.example'; "
              . "base_sb='proxy/sing-box.json'; [ -f \"\$base_sb\" ] || base_sb='proxy/sing-box.json.example'; "
              . "dir=\"instances/$name\"; mkdir -p \"\$dir\"; "
-             . "cp \"\$base_env\" \"\$dir/.env\"; cp \"\$base_sb\" \"\$dir/sing-box.json\"; chmod 600 \"\$dir/.env\"; "
+             . "copy_instance_env \"\$dir\"; cp \"\$base_sb\" \"\$dir/sing-box.json\"; "
              . "instance_use " . shell_quote($name) . "; "
              . "dp=\$(free_port); "
              . "set_env DESKTOP_PORT \"\$dp\"; "
@@ -802,10 +952,9 @@ sub handle_adopt_volume {
     my $slug = generate_unique_slug($raw_title);
     return { ok => JSON::PP::false, error => need_docker_msg() } unless length $slug;
     my $prep = "set -e; cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; "
-             . "base_env='.env'; [ -f \"\$base_env\" ] || base_env='.env.example'; "
              . "base_sb='proxy/sing-box.json'; [ -f \"\$base_sb\" ] || base_sb='proxy/sing-box.json.example'; "
              . "dir=\"instances/$slug\"; mkdir -p \"\$dir\"; "
-             . "cp \"\$base_env\" \"\$dir/.env\"; cp \"\$base_sb\" \"\$dir/sing-box.json\"; chmod 600 \"\$dir/.env\"; "
+             . "copy_instance_env \"\$dir\"; cp \"\$base_sb\" \"\$dir/sing-box.json\"; "
              . "instance_use " . shell_quote($slug) . "; "
              . "dp=\$(free_port); set_env DESKTOP_PORT \"\$dp\"; "
              . "set_env BOX_HOSTNAME \"\$(unique_hostname)\"; "
@@ -868,7 +1017,10 @@ sub handle_update_outlet {
     return { ok => JSON::PP::true, message => $out };
 }
 
-my %OPENED_DESKTOP;
+sub port_answers {
+    my ($p) = @_;
+    return system("curl -s -o /dev/null -m 2 http://127.0.0.1:" . int($p)) == 0;
+}
 sub handle_action {
     my ($body) = @_;
     my $t    = resolve_target_env($body->{instance} // 'default');
@@ -886,15 +1038,23 @@ sub handle_action {
         my $accept = ($body->{accept_ip} // '') =~ /^([0-9A-Fa-f.:]+)$/ ? $1 : '';
         my $task_cmd = "set -e; cd " . shell_quote($wdir) . "; "
                      . "export AUTO_DEPLOY=1 NO_BROWSER=0 GC_PANEL=1 GC_ACCEPT_IP=" . shell_quote($accept) . "; "
-                     . ". mac/lib-instance.sh; ensure_docker; " . $stop
+                     . ". mac/lib-instance.sh; "
+                     # 其他目录的环境用它自己的（可能是旧的）脚本启动，别让它把本机的 GoldCage 应用改成指向那个目录
+                     . ($t->{is_ext} ? "install_goldcage_app() { :; }; " : '')
+                     . "ensure_docker; " . $stop
                      . "if [ " . shell_quote($inst) . " = default ] && [ ! -f proxy/sing-box.json ]; then sync_outlet_from_env; fi; "
-                     . "start_instance " . shell_quote($inst);
+                     # 开窗口和程序坞图标统一用启动器自带的函数，旧环境自己的脚本会重复开窗
+                     . "open_desktop() { GC_PORT=\$1; }; GC_PORT=''; "
+                     . "start_instance " . shell_quote($inst) . "; "
+                     . "if [ -n \"\$GC_PORT\" ]; then cd " . shell_quote($ROOT) . "; . mac/lib-instance.sh; open_desktop \"\$GC_PORT\"; "
+                     . "show_desktop_app " . shell_quote($t->{id}) . " " . shell_quote($t->{display_name} // $inst) . "; fi";
         my $tid = start_async_task($task_cmd);
         return { ok => JSON::PP::true, task_id => $tid };
     }
 
     if ($act eq 'stop') {
         my ($rc, $out) = run_bash_capture("cd " . shell_quote($wdir) . " && . mac/lib-instance.sh && instance_use " . shell_quote($inst) . " && PROJECT=" . shell_quote($proj) . " && dc stop");
+        run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && remove_desktop_app " . shell_quote($t->{id}) . " keep") if $rc == 0;
         return $rc == 0 ? { ok => JSON::PP::true } : { ok => JSON::PP::false, error => $out };
     }
 
@@ -954,19 +1114,21 @@ sub handle_action {
     }
 
     # 用独立应用窗口打开桌面（无标签栏和地址栏）；网页自己弹出的窗口总会带一条地址栏。出口核验由前端先调 open 完成
-    if ($act eq 'open-window') {
+    if ($act eq 'open-window' || $act eq 'focus-window') {
         my $cmd = "cd " . shell_quote($wdir) . " && . mac/lib-instance.sh && instance_use " . shell_quote($inst) . " && "
                 . "port=\$(get_env DESKTOP_PORT) && printf 'PORT|%s\\n' \"\${port:-$dprt}\"";
         my ($rc, $out) = run_bash_capture($cmd);
         my $prt = ($out =~ /^PORT\|(\d+)/m) ? $1 : $dprt;
-        # 本次运行里已打开过就把那个窗口调到最前，避免重复开窗；找不到（已关闭）再新开
-        if ($OPENED_DESKTOP{$prt}) {
-            my ($frc) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && focus_chrome_window http://127.0.0.1:$prt");
-            return { ok => JSON::PP::true, launched => JSON::PP::true } if $frc == 0;
+        my $url = "http://127.0.0.1:$prt";
+        if (!port_answers($prt)) {
+            return { ok => JSON::PP::false, error => '桌面没有在运行，请先启动' };
         }
-        ($rc, $out) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && NO_BROWSER=0 open_desktop $prt");
+        if ($act eq 'focus-window') {
+            my ($frc) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && focus_chrome_window $url");
+            return { ok => JSON::PP::true, launched => $frc == 0 ? JSON::PP::true : JSON::PP::false };
+        }
+        ($rc, $out) = run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && NO_BROWSER=0 open_desktop $prt && show_desktop_app " . shell_quote($t->{id}) . " " . shell_quote($t->{display_name} // $inst));
         return { ok => JSON::PP::false, error => "打开桌面窗口失败：$out" } if $rc != 0;
-        $OPENED_DESKTOP{$prt} = 1;
         return { ok => JSON::PP::true, launched => JSON::PP::true };
     }
 
@@ -1001,10 +1163,11 @@ sub handle_action {
                 . "if [ -n \"\$vol\" ] && docker volume inspect \"\$vol\" >/dev/null 2>&1; then docker volume rm \"\$vol\" >/dev/null || { echo '数据卷正在被占用，环境没有删除'; exit 1; }; fi; "
                 . ($inst eq 'default'
                     # 默认环境的配置在项目根目录：恢复成没配置过的样子，只保留 LICENSE_KEY
-                    ? "key=\$(get_env LICENSE_KEY); rm -f .env proxy/sing-box.json proxy/.proxy-applied; "
+                    ? "key=\$(get_env LICENSE_KEY); rm -f .env proxy/sing-box.json proxy/.proxy-applied .settings-pending .settings-old compose.ports.yaml; "
                       . "if [ -n \"\$key\" ]; then cp .env.example .env; chmod 600 .env; set_env LICENSE_KEY \"\$key\"; fi"
                     : "rm -rf " . shell_quote("$wdir/instances/$inst"));
         my ($rc, $out) = run_bash_capture($del);
+        run_bash_capture("cd " . shell_quote($ROOT) . " && . mac/lib-instance.sh && remove_desktop_app " . shell_quote($t->{id})) if $rc == 0;
         return $rc == 0 ? { ok => JSON::PP::true } : { ok => JSON::PP::false, error => $out };
     }
 
@@ -1109,6 +1272,7 @@ while (my $client = $server->accept()) {
                 $jbody = eval { decode_json($body_raw) } // {};
             }
             if ($path eq '/api/rename')        { send_json($client, '200 OK', handle_rename($jbody)); return; }
+            if ($path eq '/api/settings')      { send_json($client, '200 OK', handle_settings($jbody)); return; }
             if ($path eq '/api/parse-sub')     { send_json($client, '200 OK', handle_parse_sub($jbody)); return; }
             if ($path eq '/api/precheck')      { send_json($client, '200 OK', handle_precheck($jbody)); return; }
             if ($path eq '/api/start-docker')  { send_json($client, '200 OK', handle_start_docker()); return; }

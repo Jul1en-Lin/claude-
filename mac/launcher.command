@@ -50,9 +50,10 @@ open_or_reload_launcher_window() {
 start_or_reuse_launcher
 install_goldcage_app
 
-if [ "${NO_BROWSER:-0}" != "1" ]; then
+# 双击 .command 打开时改由应用来开窗口，程序坞里才会有 GoldCage 图标；应用自己调用时（GC_FROM_APP=1）直接开窗口
+if [ "${NO_BROWSER:-0}" != "1" ] && { [ "${GC_FROM_APP:-0}" = 1 ] || ! open "$GOLDCAGE_APP_PATH" 2>/dev/null; }; then
   open_or_reload_launcher_window "${LAUNCHER_URL}"
 fi
 
 echo "✓ GoldCage 启动器已就绪：${LAUNCHER_URL}"
-echo "✓ 本机应用已安装：${GOLDCAGE_APP_PATH:-/Applications/GoldCage.app}（启动台 / 聚焦搜索 / 程序坞点击即可独立窗口打开操作 Claude）"
+echo "✓ 本机应用已安装：${GOLDCAGE_APP_PATH:-/Applications/GoldCage.app}（右键程序坞里的图标 → 选项 → 在程序坞中保留，以后一点就开）"

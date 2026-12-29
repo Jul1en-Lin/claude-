@@ -58,10 +58,14 @@ default_configured() {
 # 当前环境的容器 ID（含改名前的 claudebox 项目），附加参数原样传给 docker ps。
 # 只认自己的容器：端口上有响应不代表是这套环境，3000 常被别的开发服务占用
 project_containers() {
-  docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" "$@" 2>/dev/null
+  docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" "$@" 2>/dev/null || return 1
   if [ "$INSTANCE" = default ]; then docker ps -aq --filter label=com.docker.compose.project=claudebox "$@" 2>/dev/null; fi
 }
-service_running() { [ -n "$(project_containers --filter "label=com.docker.compose.service=$1" --filter status=running)" ]; }
+service_running() {
+  local ids
+  ids="$(project_containers --filter "label=com.docker.compose.service=$1" --filter status=running)" || return 2
+  [ -n "$ids" ]
+}
 
 # 切换到某个实例：设置 INSTANCE / ENV_FILE / PROJECT
 instance_use() {
@@ -71,13 +75,35 @@ instance_use() {
   [ -f "$ENV_FILE" ] || { echo "找不到实例 $INSTANCE 的配置：$ENV_FILE"; return 1; }
 }
 
+# 只把校验过的数字写进覆盖文件，手改 .env 也不能把端口开放到局域网。
+write_ports_file() {
+  local file="$1" extra entries="" tmp
+  extra="$(get_env BOX_EXTRA_PORTS)"
+  if [ -n "$extra" ]; then
+    entries="$(printf '%s\n' "$extra" | awk -F, -v desktop="$(get_env DESKTOP_PORT)" '
+      { for (i = 1; i <= NF && count < 10; i++) {
+          if ($i !~ /^[0-9]+(:[0-9]+)?$/) continue
+          n = split($i, p, ":"); h = p[1]+0; c = p[n]+0
+          if (h < 1024 || h > 65535 || c < 1 || c > 65535 || h == (desktop ? desktop : 3000) || seen[h]++) continue
+          printf "      - \"127.0.0.1:%d:%d\"\n", h, c
+          count++
+      } }')" || return 1
+  fi
+  if [ -z "$entries" ]; then rm -f "$file"; return; fi
+  tmp="$(mktemp "$file.XXXXXX")" || return 1
+  printf 'services:\n  net:\n    ports:\n%s\n' "$entries" > "$tmp" && mv "$tmp" "$file"
+}
+
 dc() {
   local files=(-f compose.yaml)
+  local ports="${ENV_FILE%.env}compose.ports.yaml"
   [ -f compose.override.yaml ] && files+=(-f compose.override.yaml)
   [ -f compose.custom.yaml ] && files+=(-f compose.custom.yaml)
   if [ "${INSTANCE:-default}" != default ] && [ -f "$INSTANCES_DIR/$INSTANCE/compose.custom.yaml" ]; then
     files+=(-f "$INSTANCES_DIR/$INSTANCE/compose.custom.yaml")
   fi
+  if [ "${1:-}" = up ]; then write_ports_file "$ports" || return 1; fi
+  [ -f "$ports" ] && files+=(-f "$ports")
   docker compose -p "$PROJECT" --env-file "$ENV_FILE" "${files[@]}" "$@"
 }
 
@@ -122,33 +148,62 @@ gen_hostname() {
 # 旧版本 .env.example / compose 的固定默认值：碰到就当成没设置，重新生成
 is_old_default_hostname() { case "$1" in ""|debian-desktop) return 0 ;; esac; return 1; }
 
+default_data_volume() {
+  if [ "$INSTANCE" != default ]; then echo "desktop-${INSTANCE}_config"
+  elif docker volume inspect claudebox-home >/dev/null 2>&1; then echo claudebox-home  # 旧安装沿用已有数据卷
+  else echo desktop_config; fi
+}
+
 # 确保当前实例有自己的主机名和数据卷名（只在缺失或还是旧默认值时生成，之后保持不变）
 ensure_identity() {
-  local h v
+  local h
   h="$(get_env BOX_HOSTNAME)"
   if is_old_default_hostname "$h"; then
     h="$(gen_hostname)"; set_env BOX_HOSTNAME "$h"
     echo "  已为实例 $INSTANCE 生成主机名：$h"
   fi
-  v="$(get_env DATA_VOLUME)"
-  if [ -z "$v" ]; then
-    if [ "$INSTANCE" = default ] && docker volume inspect claudebox-home >/dev/null 2>&1; then
-      v=claudebox-home      # 旧安装：沿用已有数据卷，登录状态不丢
-    elif [ "$INSTANCE" = default ]; then
-      v=desktop_config
-    else
-      v="desktop-${INSTANCE}_config"
-    fi
-    set_env DATA_VOLUME "$v"
-  fi
+  [ -n "$(get_env DATA_VOLUME)" ] || set_env DATA_VOLUME "$(default_data_volume)"
 }
 
 # ---------- 新建实例 ----------
 
+copy_instance_env() {
+  local base=".env"
+  [ -f "$base" ] || base=".env.example"
+  (umask 077; awk '!/^(BOX_EXTRA_PORTS|BOX_DIRS_SET)=/' "$base" > "$1/.env")
+}
+
+# 当前配置和待生效配置都要占位，只看映射左侧的本机端口。
+configured_ports() {
+  local file
+  for file in "$1" "${1%.env}.settings-pending"; do
+    [ -f "$file" ] || continue
+    awk -F= '
+      /^DESKTOP_PORT=/ { port=$2 }
+      /^BOX_EXTRA_PORTS=/ { extra=$2 }
+      END {
+        if (port || FILENAME ~ /[.]env$/) print port ? port : 3000
+        n=split(extra,a,",")
+        for (i=1; i<=n; i++) { sub(/:.*/, "", a[i]); if (a[i]) print a[i]+0 }
+      }' "$file"
+    [ "${2:-}" != current ] || break
+  done
+}
+
+local_env_ports() {
+  local file
+  for file in .env "$INSTANCES_DIR"/*/.env; do
+    [ -f "$file" ] && [ "$file" != "${1:-}" ] || continue
+    # 启动器自动复制的空白模板不代表已经有默认环境。
+    if [ "$file" = .env ] && [ ! -f .settings-pending ] && cmp -s .env .env.example && ! default_configured; then continue; fi
+    configured_ports "$file"
+  done
+}
+
 port_in_use() {
-  local p="$1" i
-  for i in $(instance_list); do [ "$(port_of "$i")" = "$p" ] && return 0; done
-  printf '%s\n' "${DOCKER_PORTS:-}" | grep -qx "$p" && return 0
+  local p="$1"
+  local_env_ports | grep -qxF "$p" && return 0
+  printf '%s\n' "${DOCKER_PORTS:-}" | grep -qxF "$p" && return 0
   lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1
 }
 
@@ -156,12 +211,37 @@ port_in_use() {
 # 已新建但还没启动过的环境没有容器，端口记在数据卷的 goldcage.port 标签上
 docker_host_ports() {
   local ids vols
-  vols="$(docker volume ls -q --filter label=goldcage.port 2>/dev/null)"
+  vols="$(docker volume ls -q --filter label=goldcage.port 2>/dev/null)" || return 1
+  ids="$(docker ps -aq 2>/dev/null)" || return 1
+  if [ -n "${1:-}" ]; then vols="$(printf '%s\n' "$vols" | grep -vxF -- "$1" || true)"; fi
+  if [ -n "${2:-}" ]; then ids="$(printf '%s\n' "$ids" | grep -vxF -- "$2" || true)"; fi
   # shellcheck disable=SC2086
-  [ -z "$vols" ] || docker volume inspect -f '{{index .Labels "goldcage.port"}}' $vols 2>/dev/null
-  ids="$(docker ps -aq 2>/dev/null)"
+  [ -z "$vols" ] || docker volume inspect -f '{{index .Labels "goldcage.port"}}' $vols 2>/dev/null || return 1
   # shellcheck disable=SC2086  # 每个容器 ID 是一个参数
-  [ -z "$ids" ] || docker inspect -f '{{range .HostConfig.PortBindings}}{{range .}}{{println .HostPort}}{{end}}{{end}}' $ids 2>/dev/null
+  [ -z "$ids" ] || docker inspect -f '{{range .HostConfig.PortBindings}}{{range .}}{{println .HostPort}}{{end}}{{end}}{{range .NetworkSettings.Ports}}{{range .}}{{println .HostPort}}{{end}}{{end}}' $ids 2>/dev/null
+}
+
+# 保存和启动共用。排除自己的容器和卷，但仅真正发布的端口可以跳过本机监听检查。
+settings_busy_ports() {
+  local own volume published="" reserved p
+  own="$(project_containers)" || return 1
+  volume="$(get_env DATA_VOLUME)"
+  reserved="$(docker_host_ports "${volume:-$(default_data_volume)}" "$own")" || return 1
+  if [ -n "$own" ]; then
+    # shellcheck disable=SC2086
+    published="$(docker inspect -f '{{range .NetworkSettings.Ports}}{{range .}}{{println .HostPort}}{{end}}{{end}}' $own 2>/dev/null)" || return 1
+  fi
+  reserved="$reserved
+$(local_env_ports "$ENV_FILE")"
+  if [ "$#" -eq 0 ]; then
+    while IFS= read -r p; do set -- "$@" "$p"; done < <(configured_ports "$ENV_FILE" current)
+  fi
+  for p in "$@"; do
+    [[ "$p" =~ ^[0-9]+$ ]] || continue
+    if printf '%s\n' "$reserved" | grep -qxF "$p"; then echo "$p"; continue; fi
+    printf '%s\n' "$published" | grep -qxF "$p" && continue
+    if lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then echo "$p"; fi
+  done
 }
 
 # 实例名是否已被占用：本目录的配置、任何目录的同名 compose 项目、同名数据卷。
@@ -219,19 +299,17 @@ resolve_port_conflict() {
 }
 
 new_instance() {
-  local name="$1" dir base_env base_sb port cur
+  local name="$1" dir base_sb port cur
   [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,19}$ ]] || fail "实例名只能用小写字母、数字和连字符，最多 20 个字符：$name"
   [ "$name" != default ] || fail "default 是默认实例的名字，请换一个"
   dir="$INSTANCES_DIR/$name"
   [ ! -e "$dir" ] || fail "实例 $name 已经存在：$dir"
   ! instance_name_taken "$name" || fail "名字 $name 已被其他安装目录的环境或遗留数据卷 desktop-${name}_config 占用，请换一个（想沿用旧数据请在启动器里认领）"
 
-  base_env=".env"; [ -f "$base_env" ] || base_env=".env.example"
   base_sb="proxy/sing-box.json"; [ -f "$base_sb" ] || base_sb="proxy/sing-box.json.example"
   mkdir -p "$dir" || fail "无法创建 $dir"
-  cp "$base_env" "$dir/.env"
+  copy_instance_env "$dir" || fail "无法复制环境配置"
   cp "$base_sb" "$dir/sing-box.json"
-  chmod 600 "$dir/.env"
 
   instance_use "$name" || fail "实例配置创建失败"
   port="$(free_port)"
@@ -1276,12 +1354,50 @@ focus_chrome_window() {
   return 1
 }
 
+# 把刚打开的 Chrome 窗口放到鼠标所在的屏幕。Chrome 按「主机名」记窗口位置，不分端口，
+# 启动器和所有桌面共用一份：启动器在副屏时，桌面也会开到副屏，全屏也就落在副屏。用法：place_chrome_window <网址>
+place_chrome_window() {
+  local pid n
+  for n in 1 2 3 4 5 6 7 8; do
+    for pid in $(pgrep -x "Google Chrome" 2>/dev/null); do
+      if /usr/bin/perl -e 'alarm 3; exec @ARGV' osascript -l JavaScript -e '
+        ObjC.import("AppKit");
+        function run(a) {
+          const app = Application(Number(a[0]));
+          for (const w of app.windows()) {
+            const u = w.tabs.url();
+            if (u.length !== 1 || !(u[0] === a[1] || u[0].startsWith(a[1] + "/"))) continue;
+            const m = $.NSEvent.mouseLocation, all = $.NSScreen.screens, h = all.objectAtIndex(0).frame.size.height;
+            for (let i = 0; i < all.count; i++) {
+              const f = all.objectAtIndex(i).frame, v = all.objectAtIndex(i).visibleFrame;
+              if (m.x < f.origin.x || m.x > f.origin.x + f.size.width || m.y < f.origin.y || m.y > f.origin.y + f.size.height) continue;
+              const b = w.bounds(), cx = b.x + b.width / 2, cy = h - (b.y + b.height / 2);
+              // 已经在这块屏幕上就保留用户自己调的大小
+              if (cx >= f.origin.x && cx <= f.origin.x + f.size.width && cy >= f.origin.y && cy <= f.origin.y + f.size.height) return "PLACED";
+              const W = Math.round(v.size.width * 0.94), H = Math.round(v.size.height * 0.94);
+              w.bounds = { x: Math.round(v.origin.x + (v.size.width - W) / 2), y: Math.round(h - v.origin.y - v.size.height + (v.size.height - H) / 2), width: W, height: H };
+              return "PLACED";
+            }
+          }
+          return "";
+        }' "$pid" "$1" 2>/dev/null | grep -q PLACED; then
+        return 0
+      fi
+    done
+    sleep 0.5
+  done
+  return 0
+}
+
 open_desktop() {
+  local reload=''
   [ "${NO_BROWSER:-0}" = 1 ] && return 0
-  # 启动器里点「重启桌面」：原来的窗口还开着就刷新它
-  if [ "${GC_REUSE_WINDOW:-0}" = 1 ] && focus_chrome_window "http://127.0.0.1:$1" reload; then return 0; fi
+  # 窗口还开着就调到最前，不再多开一个（同一个桌面开两个窗口会互相抢分辨率）；「重启桌面」后顺便刷新
+  [ "${GC_REUSE_WINDOW:-0}" != 1 ] || reload=reload
+  if focus_chrome_window "http://127.0.0.1:$1" "$reload"; then return 0; fi
   if [ -d "/Applications/Google Chrome.app" ]; then
     open -na "Google Chrome" --args "--app=http://127.0.0.1:$1"
+    place_chrome_window "http://127.0.0.1:$1"
   elif [ -d "/Applications/Microsoft Edge.app" ]; then
     open -na "Microsoft Edge" --args "--app=http://127.0.0.1:$1"
   elif [ -d "/Applications/Chromium.app" ]; then
@@ -1385,15 +1501,95 @@ ensure_hostrun() {
   fi
 }
 
+# 只处理设置面板的键。先整份写到临时文件，再替换目标，避免中断留下半份配置。
+# 备份保留最后一条生效值和原始字符（不经 awk -v 转义），没有生效行的键记作 !KEY。
+write_settings() {
+  local dest="$1" tmp backup=0
+  [ "$dest" = "$ENV_FILE" ] || backup=1
+  tmp="$(mktemp "$dest.XXXXXX")" || return 1
+  if awk -F= -v backup="$backup" '
+    FILENAME == ARGV[1] {
+      k=$1; sub(/^!/, "", k)
+      if (k !~ /^(MEM_LIMIT|BOX_SCALE|BOX_FULLCOLOR|SKILLS_DIR|DESKTOP_DIR|DOWNLOADS_DIR|CODE_DIR|DESKTOP_PORT|BOX_EXTRA_PORTS|BOX_DIRS_SET)$/) next
+      if (!(k in changes)) keys[++n]=k
+      changes[k]=$0
+      next
+    }
+    NF > 1 && $1 in changes { old[$1]=$0; next }
+    !backup { print }
+    END {
+      for (i=1; i<=n; i++) {
+        k=keys[i]
+        if (backup) print (k in old ? old[k] : "!" k)
+        else if (changes[k] ~ /^[A-Z_]+=/) print changes[k]
+      }
+    }' - "$ENV_FILE" > "$tmp" && mv "$tmp" "$dest"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
+apply_settings() {
+  local pending="${ENV_FILE%.env}.settings-pending" old="${ENV_FILE%.env}.settings-old"
+  [ -f "$pending" ] || return 0
+  APPLIED_SETTINGS="$(cat "$pending")" || fail "无法读取待生效的设置"
+  [ -f "$old" ] || write_settings "$old" <<< "$APPLIED_SETTINGS" || fail "无法备份原来的环境设置"
+  write_settings "$ENV_FILE" <<< "$APPLIED_SETTINGS" || fail "无法应用环境设置"
+}
+
+clear_applied_settings() {
+  local pending="${ENV_FILE%.env}.settings-pending"
+  # 启动可能需要几分钟，期间重新保存的设置留到下一次。
+  if [ -f "$pending" ] && [ "$(cat "$pending")" = "$APPLIED_SETTINGS" ]; then
+    rm -f "$pending" || fail "无法清理待生效的设置"
+  fi
+  rm -f "${ENV_FILE%.env}.settings-old" || fail "无法清理原设置备份"
+}
+
+revert_settings() {
+  local old="${ENV_FILE%.env}.settings-old"
+  write_settings "$ENV_FILE" < "$old" || fail "无法恢复原来的环境设置，请检查 $old"
+  clear_applied_settings
+  echo "GC_SETTINGS_REVERTED"
+  echo "  $1，已恢复原来的设置，正在重新启动桌面。"
+}
+
+wait_for_desktop() {
+  local port="$1" t0 told
+  verify_net_killswitch
+  echo "等待桌面就绪..."
+  t0=$SECONDS; told=0
+  while [ $((SECONDS - t0)) -lt 300 ]; do
+    curl -s -o /dev/null -m 2 "http://127.0.0.1:$port" && return 0
+    sleep 2
+    if [ "$told" = 0 ] && [ $((SECONDS - t0)) -gt 30 ]; then
+      echo "（新数据卷第一次启动时，要在桌面里装好 Claude Code，网络慢时需要几分钟）"; told=1
+    fi
+  done
+  return 1
+}
+
+desktop_timeout() {
+  dc logs --tail 10 net
+  fail "等了 5 分钟，http://127.0.0.1:$1 仍打不开。请根据上面的网关日志排查，或附上这段输出到项目 Issue 反馈"
+}
+
 start_instance() {
-  local port img t0 told
+  local port img running=0 applying=0 reason="" busy APPLIED_SETTINGS=""
   instance_use "$1" || fail "没有这个实例：$1"
   sync_outlet_from_env
+  if service_running desktop; then
+    running=1
+  elif [ "$?" = 2 ] && [ -f "${ENV_FILE%.env}.settings-pending" ]; then
+    fail "无法确认桌面是否已停止，暂不应用设置"
+  else
+    apply_settings
+    [ ! -f "${ENV_FILE%.env}.settings-old" ] || applying=1
+  fi
   port="$(get_env DESKTOP_PORT)"; port="${port:-3000}"
   echo
   echo "======== 实例 $INSTANCE ========"
   # 容器常驻后台：已经在运行也先校验出口 IP 是否变动或落入不支持地区，通过后再打开窗口
-  if service_running desktop && curl -s -o /dev/null -m 2 "http://127.0.0.1:$port"; then
+  if [ "$running" = 1 ] && curl -s -o /dev/null -m 2 "http://127.0.0.1:$port"; then
     check_and_lock_region_ip
     echo "实例 $INSTANCE 已在运行，正在打开桌面..."
     ensure_hostrun
@@ -1401,8 +1597,10 @@ start_instance() {
     open_desktop "$port"
     return 0
   fi
-  resolve_port_conflict "$port"
-  port="$(get_env DESKTOP_PORT)"; port="${port:-3000}"
+  if [ "$applying" = 0 ]; then
+    resolve_port_conflict "$port"
+    port="$(get_env DESKTOP_PORT)"; port="${port:-3000}"
+  fi
   setup_dirs
   ensure_identity
   check_and_lock_region_ip
@@ -1415,17 +1613,27 @@ start_instance() {
   apply_dmi_override
   docker volume create "$(get_env DATA_VOLUME)" >/dev/null 2>&1 || true
   legacy_down
-  dc up -d || fail "启动失败，请根据上面的报错排查，或附上这段输出到项目 Issue 反馈"
-  verify_net_killswitch
-  echo "等待桌面就绪..."
-  t0=$SECONDS; told=0
-  while [ $((SECONDS - t0)) -lt 300 ]; do
-    curl -s -o /dev/null -m 2 "http://127.0.0.1:$port" && break
-    sleep 2
-    if [ "$told" = 0 ] && [ $((SECONDS - t0)) -gt 30 ]; then
-      echo "（新数据卷第一次启动时，要在桌面里装好 Claude Code，网络慢时需要几分钟）"; told=1
+  if [ "$applying" = 1 ]; then
+    busy="$(settings_busy_ports)" || fail "无法检查 Docker 端口，请稍后重试"
+    [ -z "$busy" ] || reason="端口 ${busy%%$'\n'*} 已被占用"
+  fi
+  if [ -z "$reason" ]; then
+    if ! dc up -d; then
+      [ "$applying" = 1 ] || fail "启动失败，请根据上面的报错排查，或附上这段输出到项目 Issue 反馈"
+      reason="新设置下容器启动失败"
+    elif ! wait_for_desktop "$port"; then
+      [ "$applying" = 1 ] || desktop_timeout "$port"
+      reason="应用新设置后桌面一直没有响应"
     fi
-  done
+  fi
+  if [ -n "$reason" ]; then
+    revert_settings "$reason"
+    port="$(get_env DESKTOP_PORT)"; port="${port:-3000}"
+    dc up -d || fail "恢复原来的设置后，容器仍然无法启动"
+    wait_for_desktop "$port" || desktop_timeout "$port"
+  elif [ "$applying" = 1 ]; then
+    clear_applied_settings
+  fi
   ensure_hostrun
   install_goldcage_app   # 自动部署（NO_BROWSER=1）不开浏览器，也要装上启动器应用
   open_desktop "$port"
@@ -1528,56 +1736,107 @@ EOS
   return 0
 }
 
-# 在本机 /Applications/GoldCage.app（无写权限时退回 ~/Applications/GoldCage.app）安装原生启动器应用：
-# 点击即可无黑框唤起独立 App 窗口，查看/创建多套隔离环境、导入节点链接并直接进入窗口操作 Claude。
+# 做一个常驻程序坞的应用，打开或再次点图标时运行 launch.sh。
+# 用法：build_dock_app <应用路径> <标识> <名称> <launch.sh 内容> <图标 PNG>
+build_dock_app() {
+  local tmp plist
+  tmp="$(mktemp -d)"
+  if ! osacompile -s -o "$tmp/a.app" \
+      -e 'on openPanel()' \
+      -e 'try' \
+      -e 'do shell script "/bin/bash " & quoted form of (POSIX path of (path to me) & "Contents/Resources/launch.sh")' \
+      -e 'on error msg' \
+      -e 'activate' \
+      -e 'display alert "GoldCage" message msg' \
+      -e 'end try' \
+      -e 'end openPanel' \
+      -e 'on run' -e 'openPanel()' -e 'end run' \
+      -e 'on reopen' -e 'openPanel()' -e 'end reopen' >/dev/null 2>&1; then
+    rm -rf "$tmp"; return 1
+  fi
+  plist="$tmp/a.app/Contents/Info.plist"
+  plutil -replace CFBundleIdentifier -string "$2" "$plist"
+  plutil -replace CFBundleName -string "$3" "$plist"
+  plutil -replace CFBundleDisplayName -string "$3" "$plist"
+  plutil -replace CFBundleShortVersionString -string 3 "$plist"
+  plutil -remove CFBundleIconName "$plist" >/dev/null 2>&1   # 去掉系统默认的脚本图标，只用下面的 applet.icns
+  rm -f "$tmp/a.app/Contents/Resources/Assets.car"
+  printf '%s\n' "$4" > "$tmp/a.app/Contents/Resources/launch.sh"
+  sips -z 512 512 "$5" --out "$tmp/icon.png" >/dev/null 2>&1 \
+    && sips -s format icns "$tmp/icon.png" --out "$tmp/a.app/Contents/Resources/applet.icns" >/dev/null 2>&1 || true
+  codesign --force --sign - "$tmp/a.app" >/dev/null 2>&1 || true   # 改过内容要重新签名，否则系统会拒绝打开
+  rm -rf "$1"
+  if ! mv "$tmp/a.app" "$1"; then rm -rf "$tmp"; return 1; fi
+  rm -rf "$tmp"
+  # 立即登记，让启动台和聚焦搜索马上能找到，不用等系统扫描
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$1" >/dev/null 2>&1 || true
+}
+
+# 每个环境一个应用，桌面打开后程序坞里就有它自己的图标；点图标时交给启动器处理（窗口还在就调到最前，否则先核验出口再打开）。
+# 用法：show_desktop_app <环境 ID> <显示名称>
+show_desktop_app() {
+  local dir="$HOME/Applications/GoldCage" name bid app old want
+  name="$(printf %s "$2" | tr '/:' '--' | sed 's/^\.*//')"; name="${name:-$1} · Claude 桌面"
+  bid="local.goldcage.desktop.$(printf %s "$1" | tr -c 'A-Za-z0-9-' '-')"
+  app="$dir/$name.app"
+  want="$(printf '%s\n' \
+    '#!/bin/bash' \
+    '# desktop-app-rev 1' \
+    'export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"' \
+    "REPO='$(printf %s "$PWD" | sed "s/'/'\\\\''/g")'" \
+    'cd "$REPO" 2>/dev/null || { echo "找不到 GoldCage 文件夹，可能已移动或删除。"; exit 1; }' \
+    "exec /bin/bash mac/open-desktop.sh '$1'")"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  if [ ! -d "$app" ] || [ "$(cat "$app/Contents/Resources/launch.sh" 2>/dev/null)" != "$want" ]; then
+    remove_desktop_app "$1"   # 改过名的环境，旧名字的应用一并清掉
+    build_dock_app "$app" "$bid" "$name" "$want" docs/assets/avatar.png || return 0
+  fi
+  # 已在程序坞里就不再唤起，否则会反复触发
+  if ! desktop_app_running "$app"; then open -g "$app" >/dev/null 2>&1 || true; fi
+  return 0
+}
+
+desktop_app_running() { ps -axo command= | grep -Fxq "$1/Contents/MacOS/applet"; }
+
+# 从程序坞移走某个环境的图标；加 keep 只退出、保留应用。用法：remove_desktop_app <环境 ID> [keep]
+remove_desktop_app() {
+  local bid app pid
+  bid="local.goldcage.desktop.$(printf %s "$1" | tr -c 'A-Za-z0-9-' '-')"
+  for app in "$HOME/Applications/GoldCage"/*.app; do
+    [ -d "$app" ] || continue
+    [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null)" = "$bid" ] || continue
+    pid="$(ps -axo pid=,command= | awk -v c="$app/Contents/MacOS/applet" '{p=$1; sub(/^ *[0-9]+ /,""); if ($0==c) print p}')"
+    [ -z "$pid" ] || kill $pid 2>/dev/null || true
+    [ "${2:-}" = keep ] || rm -rf "$app"
+  done
+  return 0
+}
+
+# 在本机 /Applications/GoldCage.app（无写权限时退回 ~/Applications/GoldCage.app）安装启动器应用。
+# 它是 osacompile（macOS 自带）生成的常驻小程序：运行时程序坞里有图标，可以右键固定；点图标回到启动器窗口。
+# 窗口本身由 Chrome 打开，不能让应用打开窗口后就退出，否则程序坞里只有 Chrome 的图标。
 install_goldcage_app() {
-  local apps_dir="/Applications" app exe want img
+  local apps_dir="/Applications" app want
   if [ ! -w "$apps_dir" ]; then
     apps_dir="$HOME/Applications"
     mkdir -p "$apps_dir" 2>/dev/null || return 0
   fi
   app="$apps_dir/GoldCage.app"
   GOLDCAGE_APP_PATH="$app"
-  exe="$app/Contents/MacOS/GoldCageLauncher"
   want="$(printf '%s\n' \
     '#!/bin/bash' \
+    '# app-rev 3' \
     'export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"' \
-    "REPO='$PWD'" \
-    'cd "$REPO" || exit 1' \
-    'exec /bin/bash "$REPO/mac/launcher.command" >/tmp/goldcage-app.log 2>&1'
+    "REPO='$(printf %s "$PWD" | sed "s/'/'\\\\''/g")'" \
+    'cd "$REPO" 2>/dev/null || { echo "找不到 GoldCage 文件夹，可能已移动或删除。请打开新位置，双击最外层的「启动器-Mac.command」。"; exit 1; }' \
+    'GC_FROM_APP=1 /bin/bash mac/launcher.command >/tmp/goldcage-app.log 2>&1 || { echo "启动器没有打开成功，详情见 /tmp/goldcage-app.log"; exit 1; }'
   )"
 
-  if [ -d "$app" ] && [ "$(cat "$exe" 2>/dev/null)" = "$want" ]; then
+  if [ -d "$app" ] && [ "$(cat "$app/Contents/Resources/launch.sh" 2>/dev/null)" = "$want" ]; then
     return 0
   fi
 
-  rm -rf "$app"
-  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" || return 0
-  cat > "$app/Contents/Info.plist" <<'EOS'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>GoldCage</string>
-  <key>CFBundleDisplayName</key><string>GoldCage</string>
-  <key>CFBundleIdentifier</key><string>local.goldcage.manager</string>
-  <key>CFBundleExecutable</key><string>GoldCageLauncher</string>
-  <key>CFBundleIconFile</key><string>GoldCage</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>2</string>
-  <key>LSUIElement</key><true/>
-</dict>
-</plist>
-EOS
-  printf '%s\n' "$want" > "$exe"
-  chmod 755 "$exe"
-  img="$(mktemp -d)"
-  sips -z 256 256 docs/assets/apple-touch-icon.png --out "$img/icon.png" >/dev/null 2>&1 \
-    && sips -s format icns "$img/icon.png" --out "$app/Contents/Resources/GoldCage.icns" >/dev/null 2>&1 || true
-  rm -rf "$img"
-  touch "$app"
-  # 立即登记，让启动台和聚焦搜索马上能找到，不用等系统扫描
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" >/dev/null 2>&1 || true
+  build_dock_app "$app" local.goldcage.manager GoldCage "$want" desktop/root/usr/share/selkies/web/icon-512.png || return 0
   echo "  ✓ 已在本机安装应用：${app}（启动台 / 程序坞 / Spotlight 直接打开 GoldCage 独立窗口操作 Claude）"
   return 0
 }
